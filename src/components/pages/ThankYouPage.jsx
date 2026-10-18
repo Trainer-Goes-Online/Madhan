@@ -3,10 +3,12 @@
 /* Replica of https://havocmadhan.com/thank-you-page- (generated from the live GHL page, then kept in sync by hand). */
 import { EmbedVideo, GhlButton, VimeoVideo } from '@/components/ghl';
 import GhlPage from '@/components/ghl/GhlPage';
+import ScheduleEvent from '@/components/ScheduleEvent';
 
 export default function ThankYouPage() {
   return (
     <GhlPage>
+        <ScheduleEvent />
         <div id="section-Bkd0FMvnR" className="fullSection noBorder radius0 none c-section c-wrapper section-Bkd0FMvnR">
           <div className="inner">
             <div id="row-Y_ruJegA9P" className="row-align-center noBorder radius0 none c-row c-wrapper row-Y_ruJegA9P">

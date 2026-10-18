@@ -1,5 +1,5 @@
-import Script from 'next/script';
 import ApplicationPage from '@/components/pages/ApplicationPage';
+import LeadFormEvent from '@/components/LeadFormEvent';
 import '@/styles/pages/application.css';
 
 export const metadata = {
@@ -10,8 +10,8 @@ export const metadata = {
 export default function Page() {
   return (
     <>
-      {/* Same page tracking code as the GHL page header. */}
-      <Script id="application-lead" strategy="afterInteractive">{`window.fbq && fbq('track', 'Lead');`}</Script>
+      {/* Server-side Lead_form event (Conversions API); replaces the old browser-pixel Lead on this page. */}
+      <LeadFormEvent />
       <ApplicationPage />
     </>
   );

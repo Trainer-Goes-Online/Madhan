@@ -4,9 +4,12 @@
  * - Captures first-touch + last-touch attribution (UTMs, fbclid, Meta ad params) across pages.
  * - Maintains _fbp / _fbc cookies and a persistent external_id.
  * - Builds a CAPI-ready payload (plain + SHA-256 hashed user data) and POSTs it to the webhook.
- * - Fires the browser Pixel `Lead` with the same event_id so Meta can deduplicate against CAPI.
+ * - Fires every Meta conversion event (Lead, Schedule, AddToCart, Lead_form) server-side through
+ *   /api/meta/event (Conversions API). The browser Pixel only sends PageView.
  */
 import { META_PIXEL_ID, WEBHOOK_URL, FETCH_CLIENT_IP } from '@/lib/config';
+
+const CAPI_ENDPOINT = '/api/meta/event';
 
 const LS = {
   first: 'cx_first_touch',
@@ -14,6 +17,8 @@ const LS = {
   eid: 'cx_eid',
   am: 'cx_am',
   lead: 'cx_lead',
+  atc: 'cx_atc',
+  sched: 'cx_sched',
 };
 
 const ATTR_KEYS = [
@@ -168,6 +173,27 @@ function deviceType() {
   return 'desktop';
 }
 
+/* ---------------- phone -> dial code / country ---------------- */
+// Longest-prefix match so "+44 7700 900123" typed without the country picker still yields a country.
+// +1 and +7 are shared by several countries, so they get a dial code but no country guess.
+const DIAL_TO_ISO = {
+  '91': 'in', '44': 'gb', '61': 'au', '64': 'nz', '65': 'sg', '60': 'my', '971': 'ae', '966': 'sa', '974': 'qa',
+  '968': 'om', '965': 'kw', '973': 'bh', '92': 'pk', '880': 'bd', '94': 'lk', '977': 'np', '49': 'de', '33': 'fr',
+  '39': 'it', '34': 'es', '31': 'nl', '41': 'ch', '46': 'se', '47': 'no', '45': 'dk', '353': 'ie', '351': 'pt',
+  '48': 'pl', '27': 'za', '234': 'ng', '254': 'ke', '20': 'eg', '55': 'br', '52': 'mx', '54': 'ar', '81': 'jp',
+  '82': 'kr', '86': 'cn', '852': 'hk', '66': 'th', '62': 'id', '63': 'ph', '84': 'vn', '90': 'tr', '972': 'il',
+};
+const SHARED_DIALS = ['1', '7'];
+
+function splitInternational(digits) {
+  for (const len of [3, 2, 1]) {
+    const code = digits.slice(0, len);
+    if (DIAL_TO_ISO[code]) return { dial: code, iso: DIAL_TO_ISO[code] };
+    if (len === 1 && SHARED_DIALS.includes(code)) return { dial: code, iso: '' };
+  }
+  return { dial: '', iso: '' };
+}
+
 /* ---------------- lead submission ---------------- */
 /**
  * @param {{firstName:string,lastName:string,email:string,dialCode:string,countryIso:string,phone:string}} form
@@ -177,12 +203,19 @@ export async function submitLead(form) {
   const eventTime = Math.floor(Date.now() / 1000);
 
   const email = norm.email(form.email);
-  const dial = norm.phone(form.dialCode);
+  let dial = norm.phone(form.dialCode);
   const local = norm.phone(form.phone);
   const phoneDigits = local.startsWith(dial) && local.length > 10 ? local : dial + local;
+  let countryIso = form.countryIso;
+  if (!dial) {
+    // International number typed with a leading "+": work the country out from the dial code.
+    const guess = splitInternational(phoneDigits);
+    dial = guess.dial;
+    countryIso = countryIso || guess.iso;
+  }
   const fn = norm.name(form.firstName);
   const ln = norm.name(form.lastName);
-  const country = norm.plain(form.countryIso);
+  const country = norm.plain(countryIso);
   const externalId = getExternalId();
 
   const fbp = ensureFbp();
@@ -260,18 +293,114 @@ export async function submitLead(form) {
   const am = { em: email, ph: phoneDigits, fn, ln, country, external_id: externalId };
   store.set(LS.am, am);
 
-  firePixelLead(eventId, am);
-  await postWebhook(payload);
+  // Lead goes to Meta only through CAPI (same event_id as the webhook payload, so any copy of this event
+  // that the webhook workflow forwards to Meta is deduplicated). The Pixel just gets the advanced-matching
+  // data stored above for later PageViews.
+  await Promise.all([
+    postWebhook(payload),
+    sendCapi('Lead', {
+      eventId,
+      eventTime,
+      user: { email, phone: phoneDigits, first_name: fn, last_name: ln, country, external_id: externalId },
+      fbp,
+      fbc: resolveFbc(),
+      customData: payload.custom_data,
+    }),
+  ]);
   return payload;
 }
 
-function firePixelLead(eventId, am) {
-  if (typeof window.fbq !== 'function' || !META_PIXEL_ID) return;
+/** _fbc from the cookie, or rebuilt from the captured fbclid when the cookie is missing (iOS / in-app browsers). */
+function resolveFbc() {
+  const cookie = getCookie('_fbc');
+  if (cookie) return cookie;
+  const { flat, last, first } = getAttribution();
+  if (!flat.fbclid) return '';
+  const touch = last.fbclid ? last : first;
+  const clickTs = Date.parse(touch.timestamp) || Date.now();
+  return `fb.1.${clickTs}.${flat.fbclid}`;
+}
+
+/** Identity saved from the popup form (phone is stored as +digits). Empty for visitors who never submitted it. */
+function savedUser() {
+  const lead = getSavedLead();
+  const am = store.get(LS.am) || {};
+  return {
+    email: lead?.email || am.em || '',
+    phone: lead?.phone || am.ph || '',
+    first_name: lead?.firstName || am.fn || '',
+    last_name: lead?.lastName || am.ln || '',
+    country: am.country || '',
+    external_id: getExternalId(),
+  };
+}
+
+/**
+ * Sends one event to Meta through our server (/api/meta/event -> Conversions API).
+ * Never throws and never blocks the funnel; keepalive lets it finish during a page navigation.
+ */
+export async function sendCapi(eventName, { eventId, eventTime, user, fbp, fbc, customData } = {}) {
+  const body = JSON.stringify({
+    event_name: eventName,
+    event_id: eventId,
+    event_time: eventTime || Math.floor(Date.now() / 1000),
+    event_source_url: location.href,
+    user: user || savedUser(),
+    fbp: fbp || ensureFbp(),
+    fbc: fbc || resolveFbc(),
+    custom_data: customData || {},
+  });
   try {
-    // Re-init with advanced matching so the browser event carries hashed user data too.
-    window.fbq('init', META_PIXEL_ID, am);
-    window.fbq('track', 'Lead', { content_name: 'Strategy Call Application' }, { eventID: eventId });
-  } catch { /* never block the funnel */ }
+    await Promise.race([
+      fetch(CAPI_ENDPOINT, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true }),
+      new Promise((r) => setTimeout(r, 4000)),
+    ]);
+  } catch {
+    try { navigator.sendBeacon?.(CAPI_ENDPOINT, new Blob([body], { type: 'application/json' })); } catch { /* noop */ }
+  }
+}
+
+const LEAD_CUSTOM_DATA = {
+  content_name: 'Strategy Call Application',
+  content_category: 'Calisthenics Coaching',
+  lead_type: 'strategy_call',
+};
+
+/** AddToCart: first landing-page CTA click per browser. event_id = sha256(fbp|atc), so repeats dedupe at Meta too. */
+export async function trackAddToCart() {
+  try {
+    if (localStorage.getItem(LS.atc)) return;
+    localStorage.setItem(LS.atc, '1'); // optimistic: set before the request leaves
+  } catch { /* storage blocked: fall through, Meta's event_id dedupe still applies */ }
+  const fbp = ensureFbp();
+  const eventId = await sha256(`${fbp}|atc`) || `atc.${getExternalId()}`;
+  await sendCapi('AddToCart', { eventId, fbp, customData: { content_name: LEAD_CUSTOM_DATA.content_name, content_category: LEAD_CUSTOM_DATA.content_category } });
+}
+
+/** Schedule: a call was booked. One event per popup submission (event_id is derived from it). */
+export async function trackSchedule() {
+  const lead = getSavedLead();
+  const eventId = `schedule.${getExternalId()}${lead?.savedAt ? `.${lead.savedAt}` : ''}`;
+  try {
+    if (localStorage.getItem(LS.sched) === eventId) return;
+    localStorage.setItem(LS.sched, eventId);
+  } catch { /* noop */ }
+  await sendCapi('Schedule', {
+    eventId,
+    customData: { content_name: 'Strategy Call', content_category: LEAD_CUSTOM_DATA.content_category, lead_type: LEAD_CUSTOM_DATA.lead_type },
+  });
+}
+
+/** Lead_form: someone opened the /application form page. Once per tab session. */
+export async function trackLeadForm() {
+  try {
+    if (sessionStorage.getItem('cx_leadform')) return;
+    sessionStorage.setItem('cx_leadform', '1');
+  } catch { /* noop */ }
+  await sendCapi('Lead_form', {
+    eventId: `lead_form.${getExternalId()}.${Date.now()}`,
+    customData: { content_name: 'Application Form', content_category: LEAD_CUSTOM_DATA.content_category },
+  });
 }
 
 async function postWebhook(payload) {
@@ -302,15 +431,6 @@ async function postWebhook(payload) {
       }
     } catch { /* swallow */ }
   }
-}
-
-/* ---------------- misc pixel helpers ---------------- */
-export function trackCustom(name, data = {}) {
-  try { window.fbq?.('trackCustom', name, data); } catch { /* noop */ }
-}
-
-export function track(name, data = {}, eventId) {
-  try { window.fbq?.('track', name, data, eventId ? { eventID: eventId } : undefined); } catch { /* noop */ }
 }
 
 const LEAD_TTL = 14 * 24 * 60 * 60 * 1000;

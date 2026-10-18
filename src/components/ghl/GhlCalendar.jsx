@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import Script from 'next/script';
-import { attributionQuery, getSavedLead } from '@/lib/tracking';
+import { attributionQuery, getSavedLead, trackSchedule } from '@/lib/tracking';
 import { GHL_CALENDAR_URL } from '@/lib/config';
 
 /**
@@ -31,6 +31,19 @@ export default function GhlCalendar({ className }) {
     // form_embed.js auto-resizes iframes whose id is "<widgetId>_<timestamp>".
     const widgetId = url.pathname.split('/').filter(Boolean).pop() || 'calendar';
     setFrame({ id: `${widgetId}_${Date.now()}`, src: url.toString() });
+  }, []);
+
+  // The GHL widget posts a message to the parent page when a booking is confirmed
+  // (["msgsndr-booking-complete", {...}]). That is the Schedule moment.
+  useEffect(() => {
+    const onMessage = (e) => {
+      if (!/(leadconnectorhq|msgsndr)\.com$/.test(new URL(e.origin).hostname)) return;
+      let text = '';
+      try { text = typeof e.data === 'string' ? e.data : JSON.stringify(e.data); } catch { return; }
+      if (/msgsndr-booking-complete|booking[-_ ]?complete/i.test(text)) trackSchedule();
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
   }, []);
 
   return (
