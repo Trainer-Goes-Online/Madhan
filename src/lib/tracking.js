@@ -8,6 +8,7 @@
  *   /api/meta/event (Conversions API). The browser Pixel only sends PageView.
  */
 import { META_PIXEL_ID, WEBHOOK_URL, FETCH_CLIENT_IP } from '@/lib/config';
+import { markBooked } from '@/lib/dedupe';
 
 const CAPI_ENDPOINT = '/api/meta/event';
 
@@ -379,6 +380,7 @@ export async function trackAddToCart() {
 
 /** Schedule: a call was booked. One event per popup submission (event_id is derived from it). */
 export async function trackSchedule() {
+  markBooked(); // booking confirmed: lock the calendar for this browser (see dedupe.js)
   const lead = getSavedLead();
   const eventId = `schedule.${getExternalId()}${lead?.savedAt ? `.${lead.savedAt}` : ''}`;
   try {

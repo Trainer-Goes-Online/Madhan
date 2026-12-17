@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import Script from 'next/script';
 import { attributionQuery, getSavedLead, trackSchedule } from '@/lib/tracking';
 import { GHL_CALENDAR_URL } from '@/lib/config';
+import { THANK_YOU_PATH, activeBookingTs } from '@/lib/dedupe';
 
 /**
  * GHL calendar widget embed (link set by NEXT_PUBLIC_GHL_CALENDAR_URL). Prefills the lead captured
@@ -11,8 +12,14 @@ import { GHL_CALENDAR_URL } from '@/lib/config';
  */
 export default function GhlCalendar({ className }) {
   const [frame, setFrame] = useState(null);
+  // 'booked' = a call is already booked from this browser (or was just booked): the calendar is not shown.
+  const [booked, setBooked] = useState(false);
 
   useEffect(() => {
+    if (activeBookingTs()) {
+      setBooked(true);
+      return;
+    }
     let url;
     try {
       url = new URL(GHL_CALENDAR_URL);
@@ -40,7 +47,13 @@ export default function GhlCalendar({ className }) {
       if (!/(leadconnectorhq|msgsndr)\.com$/.test(new URL(e.origin).hostname)) return;
       let text = '';
       try { text = typeof e.data === 'string' ? e.data : JSON.stringify(e.data); } catch { return; }
-      if (/msgsndr-booking-complete|booking[-_ ]?complete/i.test(text)) trackSchedule();
+      if (/msgsndr-booking-complete|booking[-_ ]?complete/i.test(text)) {
+        trackSchedule(); // also locks the calendar for this browser
+        // Remove the calendar right away so a double click / second submit inside the widget is impossible,
+        // then continue to the thank-you page.
+        setBooked(true);
+        setTimeout(() => window.location.assign(THANK_YOU_PATH), 2500);
+      }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
@@ -49,7 +62,15 @@ export default function GhlCalendar({ className }) {
   return (
     <div className={className} is-preview="false">
       <div id="calendarAppointmentBookingMain">
-        {frame ? (
+        {booked ? (
+          <div style={{ textAlign: 'center', padding: '40px 20px', color: '#101828', fontFamily: 'inherit' }}>
+            <h2 style={{ margin: '0 0 12px', fontSize: 22 }}>Your strategy call is already booked</h2>
+            <p style={{ margin: '0 0 20px', lineHeight: 1.5 }}>
+              We have your slot. To change the time, use the reschedule link in your confirmation email or WhatsApp message.
+            </p>
+            <a href={THANK_YOU_PATH} style={{ color: '#188bf6', fontWeight: 700 }}>View my booking details</a>
+          </div>
+        ) : frame ? (
           <>
             <iframe
               src={frame.src}

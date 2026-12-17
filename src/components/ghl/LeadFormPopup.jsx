@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { usePopup } from './GhlPage';
 import { submitLead } from '@/lib/tracking';
 import { BOOKING_PATH } from '@/lib/config';
+import { activeLeadTs, claimLead, returnPath } from '@/lib/dedupe';
 import './ghl-form.css';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -29,6 +30,7 @@ export default function LeadFormPopup({ exitIntent = false }) {
   const [errors, setErrors] = useState({});
   const [submitting, setSubmitting] = useState(false);
   const autoShown = useRef(false);
+  const submitLock = useRef(false); // synchronous: state updates are too slow to stop a fast double click / Enter
 
   // Once the popup has been open (by a button or a trigger), it is not auto-opened again.
   useEffect(() => {
@@ -43,6 +45,8 @@ export default function LeadFormPopup({ exitIntent = false }) {
     if (!exitIntent) return undefined;
     const trigger = () => {
       if (autoShown.current) return;
+      // Already submitted in the last 24 h: never pop the form up on its own (a button click redirects instead).
+      if (activeLeadTs()) return;
       autoShown.current = true;
       open();
     };
@@ -72,6 +76,18 @@ export default function LeadFormPopup({ exitIntent = false }) {
     };
   }, [exitIntent, open]);
 
+  // Back button / bfcache can restore this page frozen mid-submit (spinner on, popup open): reset it.
+  useEffect(() => {
+    const onShow = (e) => {
+      if (!e.persisted) return;
+      submitLock.current = false;
+      setSubmitting(false);
+      close();
+    };
+    window.addEventListener('pageshow', onShow);
+    return () => window.removeEventListener('pageshow', onShow);
+  }, [close]);
+
   useEffect(() => {
     if (!isOpen) return undefined;
     const onKey = (e) => e.key === 'Escape' && close();
@@ -88,14 +104,23 @@ export default function LeadFormPopup({ exitIntent = false }) {
 
   const onSubmit = async (e) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || submitLock.current) return;
     const next = {};
     if (String(values.phone).replace(/\D/g, '').length < 7) next.phone = 'Please enter a valid phone number';
     if (!EMAIL_RE.test(values.email.trim())) next.email = 'Please enter a valid email address';
     setErrors(next);
     if (Object.keys(next).length) return;
 
+    submitLock.current = true; // stays locked: the page navigates away once the submit is done
     setSubmitting(true);
+
+    // Same email or phone already submitted from this browser in the last 24 h (or a submit is already in
+    // flight in another tab): no new lead is sent, the visitor just continues to booking.
+    // claimLead() records the submission before the request leaves, so every later attempt sees it.
+    if (!claimLead(values.email, values.phone)) {
+      window.location.assign(returnPath());
+      return;
+    }
     try {
       await submitLead({
         firstName: values.first_name,
