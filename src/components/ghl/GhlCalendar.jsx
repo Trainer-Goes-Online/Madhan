@@ -61,6 +61,12 @@ export default function GhlCalendar({ className }) {
 
   return (
     <div className={className} is-preview="false">
+      {!booked && (
+        <p className="calendar-refresh-note">
+          Can&apos;t see the booking calendar?{' '}
+          <button type="button" onClick={() => window.location.reload()}>Refresh the page</button>
+        </p>
+      )}
       <div id="calendarAppointmentBookingMain">
         {booked ? (
           <div style={{ textAlign: 'center', padding: '40px 20px', color: '#101828', fontFamily: 'inherit' }}>
